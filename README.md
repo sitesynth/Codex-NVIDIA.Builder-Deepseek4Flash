@@ -1,66 +1,121 @@
-# codex-ollama-proxy
+# Codex → NVIDIA Build API Proxy
 
-Route the **Codex desktop app** to Ollama while keeping GPT models working, by
-sitting between the app and the real ChatGPT backend — the same trick as the
-`zai` proxy (Claude Code → Z.AI), adapted for Codex's `/responses` protocol.
+FastAPI proxy that lets **Codex desktop** use NVIDIA Build API models (DeepSeek, Mistral, Llama, etc.) while keeping all `~/.codex/` state intact — trust levels, AGENTS.md, MCP servers, session history.
 
 ```
-Desktop Codex
-  ├─ chatgpt_base_url = http://127.0.0.1:8788   →  this proxy
-  │      ├─ model = gpt-5.x            → passthrough to https://chatgpt.com  (GPT unaffected)
-  │      └─ model = nemotron-3-...     → Ollama (http://localhost:11434/v1)
-  └─ model_catalog_json = .../custom_catalog.json  →  "Nemotron (Ollama)" shows up in the picker
+Codex desktop
+  └─ openai_base_url = http://127.0.0.1:8788/v1
+        ├─ model = gpt-5.4-mini  →  NVIDIA Build API  (your chosen model)
+        ├─ compaction request    →  chatgpt.com/backend-api/codex  (gpt-5.4)
+        └─ other GPT models      →  chatgpt.com/backend-api/codex  (passthrough)
 ```
 
-## Run
+**What it handles:**
+- Translates OpenAI Responses API (`input[]` + `instructions`) → Chat Completions and back
+- zstd-compressed request bodies (Codex compresses everything, sometimes without headers)
+- WebSocket and HTTP streaming (`ws://` + `http://`)
+- Tool calls with full conversation history (function_call / function_call_output items)
+- Auto-compaction routed to ChatGPT so long sessions stay stable
+- `system` messages hoisted to front (required by many vLLM-backed models)
+
+
+## Setup
+
+### 1. Get an NVIDIA API key
+
+Sign up at [build.nvidia.com](https://build.nvidia.com) → API Keys → Create Key.  
+Free tier includes credits for most models. Browse available models at `https://integrate.api.nvidia.com/v1/models`.
+
+### 2. Install dependencies
 
 ```bash
-cp .env.example .env      # tweak OLLAMA_MODEL if needed
-./start.sh                # http://127.0.0.1:8788, creates .venv on first run
+cd codex-ollama-proxy
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
 ```
 
-Health check: `curl -s localhost:8788/` → `{"status":"ok",...}`
+### 3. Configure
 
-## Wire up the desktop app
+```bash
+cp .env.example .env
+# Edit .env and set NVIDIA_API_KEY
+```
 
-Back up first — config edits have broken the app before:
+Key `.env` settings:
+
+| Variable | Default | Description |
+|---|---|---|
+| `NVIDIA_API_KEY` | — | Your NVIDIA Build API key (required) |
+| `NVIDIA_MODEL` | `deepseek-ai/deepseek-v4-flash` | Model to use for inference |
+| `MASK_MODEL` | `gpt-5.4-mini` | Codex model name that gets routed to NVIDIA |
+| `COMPACT_MODEL` | `gpt-5.4` | Model used for auto-compaction (ChatGPT passthrough) |
+
+### 4. Wire up Codex
+
+Add to `~/.codex/config.toml`:
+
+```toml
+openai_base_url = "http://127.0.0.1:8788/v1"
+chatgpt_base_url = "http://127.0.0.1:8788"
+model_context_window = 128000
+model_auto_compact_token_limit = 100000
+```
+
+Back up first:
 ```bash
 tar -czf ~/codex-backup-$(date +%s).tar.gz -C ~ .codex
 ```
 
-Add to `~/.codex/config.toml` (exact key location to confirm on first launch):
-```toml
-chatgpt_base_url = "http://127.0.0.1:8788"
-model_catalog_json = "/Users/miguelaprossine/codex-ollama-proxy/custom_catalog.json"
+### 5. Start the proxy
+
+```bash
+./proxy-on.sh    # starts proxy + opens Codex
+# or manually:
+source .env && uvicorn main:app --host 127.0.0.1 --port 8788
 ```
-Then fully quit (`Cmd+Q`) and relaunch Codex.
 
-If the app refuses to start, remove the two keys and relaunch (or restore the backup).
+Health check:
+```bash
+curl -s localhost:8788/
+# {"status":"ok","nvidia_model":"deepseek-ai/deepseek-v4-flash",...}
+```
 
-## Workflow
+Switch back to normal GPT:
+```bash
+./proxy-off.sh
+```
 
-**Step 1 — capture the protocol (CAPTURE=1, default).**
-With the proxy running and `chatgpt_base_url` set, send ONE message in the app
-using a normal GPT model. A file appears in `captures/…-responses.log` containing
-the exact request + streamed response of the `/responses` call. That tells us
-whether the desktop's protocol matches Ollama's `/v1/responses` (then it's pure
-passthrough, like zai) or needs a translation layer.
 
-**Step 2 — route the Ollama model.**
-Pick "Nemotron (Ollama)" in the picker. The proxy already forwards that slug to
-`OLLAMA_BASE`. If the captured formats differ, the translation goes in the
-`if to_ollama:` branch of `main.py` (`_stream_upstream` call).
+## Choosing a model
+
+Test which models support tool calling on your account:
+
+```bash
+curl -s https://integrate.api.nvidia.com/v1/models \
+  -H "Authorization: Bearer $NVIDIA_API_KEY" | python3 -c "
+import json,sys
+for m in json.load(sys.stdin)['data']: print(m['id'])
+"
+```
+
+Models confirmed to work with full tool-call sequences (as of June 2026):
+
+| Model | Notes |
+|---|---|
+| `deepseek-ai/deepseek-v4-flash` | Best: handles long tool histories, fast |
+| `deepseek-ai/deepseek-v4-pro` | Slower but more capable |
+| `meta/llama-3.3-70b-instruct` | Good fallback, ~9s latency |
+
+To switch model, change `NVIDIA_MODEL` in `.env` and restart the proxy.
+
 
 ## Files
-- `main.py` — FastAPI proxy (routing + passthrough + capture)
-- `custom_catalog.json` — adds the Ollama model to the desktop picker
-- `.env.example` — UPSTREAM / OLLAMA_BASE / OLLAMA_MODEL / CAPTURE
-- `start.sh` — venv bootstrap + uvicorn
-- `captures/` — protocol capture logs (step 1)
 
-## Open questions (validate on first run)
-1. Does the desktop honor `chatgpt_base_url` over plain `http://` (no TLS)?
-2. Exact config section for `chatgpt_base_url` / `model_catalog_json` (top-level vs `[features]`).
-3. Does the desktop's `/responses` payload match Ollama's, or need translation?
-4. Auth: GPT passthrough forwards the OAuth `Authorization` header; the Ollama
-   branch drops it. Confirm the backend accepts the forwarded token unchanged.
+| File | Purpose |
+|---|---|
+| `main.py` | FastAPI proxy — routing, translation, streaming |
+| `proxy-on.sh` | Enable proxy in config + start + open Codex |
+| `proxy-off.sh` | Disable proxy in config + stop |
+| `.env.example` | Config template |
+| `requirements.txt` | Python dependencies |
